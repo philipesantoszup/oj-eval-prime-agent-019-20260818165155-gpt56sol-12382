@@ -1,53 +1,110 @@
 #pragma once
 #include "simulator.hpp"
+
 namespace sjtu {
 
 void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
                Rater &rater, GpuSimulator &gpu_sim,
                MatrixMemoryAllocator matrix_memory_allocator) {
   assert(keys.size() == values.size());
-  for (size_t i = 0; i < keys.size(); ++i) {
-    auto current_query = rater.GetNextQuery();
-    /*
-     * Implement your calculation logic here.
-     * You can use the GpuSimulator instance to perform matrix operations.
-     * For example:
-     * gpu_sim.MoveMatrixToGpuHbm(keys[i]);
-     * When your need a new matrix, to avoid memory leak, you should use
-     * Matrix* new_matrix =
-     * matrix_memory_allocator.Allocate(YOUR_MATRIX_NAME(string, which is
-     * helpful for debugging)); It can manage the memory of matrices
-     * automatically.
-     */
 
-    /*
-     *
-     *
-     *
-     *
-     *
-     *
-     * YOUR CODE HERE
-     *
-     *
-     *
-     *
-     *
-     *
-     */
+  // These two matrices are kept in SRAM between rounds.  key_prefix is stored
+  // transposed (d x rounds), which avoids repeatedly transposing the prefix.
+  Matrix *key_prefix = nullptr;
+  Matrix *value_prefix = nullptr;
+
+  for (size_t round = 0; round < keys.size(); ++round) {
+    Matrix *query = rater.GetNextQuery();
+
+    // Put this round's operands in SRAM.  The simulator overlaps this IO with
+    // any calculation that is already ready.
+    gpu_sim.MoveMatrixToSharedMem(query);
+    gpu_sim.MoveMatrixToSharedMem(keys[round]);
+    gpu_sim.MoveMatrixToSharedMem(values[round]);
+
+    // Maintain K^T and V incrementally.  Thus each input row is transferred
+    // only once and the O(round*d) prefixes remain available for later rounds.
+    gpu_sim.Transpose(keys[round], kInSharedMemory);
+    if (round == 0) {
+      key_prefix = keys[round];
+      value_prefix = values[round];
+    } else {
+      Matrix *next_keys =
+          matrix_memory_allocator.Allocate("key_prefix_" + std::to_string(round));
+      Matrix *next_values = matrix_memory_allocator.Allocate(
+          "value_prefix_" + std::to_string(round));
+
+      gpu_sim.Concat(key_prefix, keys[round], next_keys, 1, kInSharedMemory);
+      gpu_sim.ReleaseMatrix(key_prefix);
+      gpu_sim.ReleaseMatrix(keys[round]);
+      key_prefix = next_keys;
+
+      gpu_sim.Concat(value_prefix, values[round], next_values, 0,
+                     kInSharedMemory);
+      gpu_sim.ReleaseMatrix(value_prefix);
+      gpu_sim.ReleaseMatrix(values[round]);
+      value_prefix = next_values;
+    }
+
+    Matrix *answer = matrix_memory_allocator.Allocate(
+        "answer_" + std::to_string(round));
+
+    if (round == 0) {
+      // Softmax of a single number is exactly one, so the first answer is V.
+      gpu_sim.Copy(value_prefix, answer, kInSharedMemory);
+    } else {
+      Matrix *scores = matrix_memory_allocator.Allocate(
+          "scores_" + std::to_string(round));
+      Matrix *exponentials = matrix_memory_allocator.Allocate(
+          "exponentials_" + std::to_string(round));
+
+      gpu_sim.MatMul(query, key_prefix, scores);
+      gpu_sim.MatExp(scores, exponentials);
+      gpu_sim.ReleaseMatrix(scores);
+
+      // Sum() reduces a complete matrix, so form softmax independently for
+      // every row, then join the normalized rows back into one matrix.
+      Matrix *probabilities = nullptr;
+      for (size_t row_index = 0; row_index <= round; ++row_index) {
+        Matrix *row = matrix_memory_allocator.Allocate(
+            "exp_row_" + std::to_string(round) + "_" +
+            std::to_string(row_index));
+        Matrix *row_sum = matrix_memory_allocator.Allocate(
+            "row_sum_" + std::to_string(round) + "_" +
+            std::to_string(row_index));
+        Matrix *normalized = matrix_memory_allocator.Allocate(
+            "softmax_row_" + std::to_string(round) + "_" +
+            std::to_string(row_index));
+
+        gpu_sim.GetRow(exponentials, row_index, row, kInSharedMemory);
+        gpu_sim.Sum(row, row_sum);
+        gpu_sim.MatDiv(row, row_sum, normalized);
+        gpu_sim.ReleaseMatrix(row);
+        gpu_sim.ReleaseMatrix(row_sum);
+
+        if (probabilities == nullptr) {
+          probabilities = normalized;
+        } else {
+          Matrix *joined = matrix_memory_allocator.Allocate(
+              "probabilities_" + std::to_string(round) + "_" +
+              std::to_string(row_index));
+          gpu_sim.Concat(probabilities, normalized, joined, 0,
+                         kInSharedMemory);
+          gpu_sim.ReleaseMatrix(probabilities);
+          gpu_sim.ReleaseMatrix(normalized);
+          probabilities = joined;
+        }
+      }
+
+      gpu_sim.ReleaseMatrix(exponentials);
+      gpu_sim.MatMul(probabilities, value_prefix, answer);
+      gpu_sim.ReleaseMatrix(probabilities);
+    }
+
+    gpu_sim.ReleaseMatrix(query);
+    gpu_sim.MoveMatrixToGpuHbm(answer);
     gpu_sim.Run(false, &matrix_memory_allocator);
-    //rater.CommitAnswer(YOUR_ANSWER_MATRIX)(Commit after running the simulator.)
-    /*********************  End of your code *********************/
-  
-    /*
-     * If you want to print debug information, you can use:
-     * gpu_sim.Run(true, &matrix_memory_allocator);
-     * At the end of your calculation, you should commit the answer:
-     * rater.CommitAnswer(YOUR_ANSWER_MATRIX) in each iteration.
-     * Your answer matrix should be in GPU HBM.
-     * After the answer is committed, the answer matrix will be released
-     * automatically.
-     */
+    rater.CommitAnswer(*answer);
   }
 }
 
