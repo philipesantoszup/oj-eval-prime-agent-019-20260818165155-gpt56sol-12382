@@ -30,7 +30,6 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
 
     // Put this round's operands in SRAM.  The simulator overlaps this IO with
     // any calculation that is already ready.
-    gpu_sim.MoveMatrixToSharedMem(query);
     gpu_sim.MoveMatrixToSharedMem(keys[round]);
     gpu_sim.MoveMatrixToSharedMem(values[round]);
 
@@ -58,19 +57,26 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
       value_prefix = next_values;
     }
 
+    // Finish growing the caches before admitting the much larger query.  This
+    // avoids overlapping the query with both old and new cache allocations.
+    gpu_sim.Run(false, &matrix_memory_allocator);
+
     Matrix *answer = matrix_memory_allocator.Allocate(
         "answer_" + std::to_string(round));
 
     if (round == 0) {
       // Softmax of a single number is exactly one, so the first answer is V.
       gpu_sim.Copy(value_prefix, answer, kInSharedMemory);
+      gpu_sim.ReleaseMatrix(query);
     } else {
+      gpu_sim.MoveMatrixToSharedMem(query);
       Matrix *scores = matrix_memory_allocator.Allocate(
           "scores_" + std::to_string(round));
       Matrix *exponentials = matrix_memory_allocator.Allocate(
           "exponentials_" + std::to_string(round));
 
       gpu_sim.MatMul(query, key_prefix, scores);
+      gpu_sim.ReleaseMatrix(query);
       gpu_sim.MatExp(scores, exponentials);
       gpu_sim.ReleaseMatrix(scores);
 
@@ -113,7 +119,6 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
       gpu_sim.ReleaseMatrix(probabilities);
     }
 
-    gpu_sim.ReleaseMatrix(query);
     gpu_sim.MoveMatrixToGpuHbm(answer);
     gpu_sim.Run(false, &matrix_memory_allocator);
     rater.CommitAnswer(*answer);
